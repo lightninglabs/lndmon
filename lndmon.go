@@ -40,7 +40,10 @@ func start() error {
 
 	programStartTime := time.Now()
 
-	// Initialize our lnd client, requiring at least lnd v0.11.
+	// Initialize our lnd client, requiring at least lnd v0.14 since that
+	// is the first version with the SERVER_ACTIVE wallet state. We block
+	// until that state is reached, as some RPCs can still fail while lnd
+	// is only RPC_ACTIVE and its main server is still starting up.
 	lnd, err := lndclient.NewLndServices(
 		&lndclient.LndServicesConfig{
 			LndAddress: cfg.Lnd.Host,
@@ -52,9 +55,9 @@ func start() error {
 			TLSPath:    cfg.Lnd.TLSPath,
 			CheckVersion: &verrpc.Version{
 				AppMajor: 0,
-				AppMinor: 13,
+				AppMinor: 14,
 			},
-			BlockUntilUnlocked: true,
+			BlockUntilServerActive: true,
 		},
 	)
 	if err != nil {
