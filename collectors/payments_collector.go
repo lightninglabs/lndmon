@@ -49,26 +49,31 @@ var (
 type paymentsMonitor struct {
 	client routerrpc.RouterClient
 
-	lnd *lndclient.LndServices
+	// newCtx attaches router macaroon authentication to ctx. The context it
+	// returns must be derived from ctx, since stop() relies on cancelling
+	// ctx to end the stream.
+	newCtx func(context.Context) (context.Context, error)
 
 	errChan chan error
 
-	// quit is closed to signal that we need to shutdown.
-	quit chan struct{}
+	// cancel cancels the stream context so a blocked Recv returns.
+	cancel context.CancelFunc
 
 	wg sync.WaitGroup
 }
 
-// newPaymentsMonitor creates a new payments monitor and ensures the context
-// includes macaroon authentication.
+// newPaymentsMonitor creates a new payments monitor.
 func newPaymentsMonitor(lnd *lndclient.LndServices,
 	errChan chan error) *paymentsMonitor {
 
 	return &paymentsMonitor{
-		client:  routerrpc.NewRouterClient(lnd.ClientConn),
-		lnd:     lnd,
+		client: routerrpc.NewRouterClient(lnd.ClientConn),
+		newCtx: func(ctx context.Context) (context.Context, error) {
+			return lnd.WithMacaroonAuthForService(
+				ctx, lndclient.RouterServiceMac,
+			)
+		},
 		errChan: errChan,
-		quit:    make(chan struct{}),
 	}
 }
 
@@ -76,11 +81,11 @@ func newPaymentsMonitor(lnd *lndclient.LndServices,
 func (p *paymentsMonitor) start() error {
 	paymentLogger.Info("Starting payments monitor...")
 
-	// Attach macaroon authentication for the router service.
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx, err := p.lnd.WithMacaroonAuthForService(
-		ctx, lndclient.RouterServiceMac,
-	)
+	p.cancel = cancel
+
+	// Attach macaroon authentication for the router service.
+	ctx, err := p.newCtx(ctx)
 	if err != nil {
 		cancel()
 
@@ -112,21 +117,25 @@ func (p *paymentsMonitor) start() error {
 		}()
 
 		for {
-			select {
-			case <-p.quit:
-				return
-
-			default:
-				payment, err := stream.Recv()
-				if err != nil {
-					paymentLogger.Errorf("Error receiving "+
-						"payment update: %v", err)
-
-					p.errChan <- err
+			payment, err := stream.Recv()
+			if err != nil {
+				// Canceled context means shutdown in progress.
+				if ctx.Err() != nil {
 					return
 				}
-				processPaymentUpdate(payment)
+
+				paymentLogger.Errorf("Error receiving "+
+					"payment update: %v", err)
+
+				select {
+				case p.errChan <- err:
+				case <-ctx.Done():
+				}
+
+				return
 			}
+
+			processPaymentUpdate(payment)
 		}
 	}()
 
@@ -137,7 +146,10 @@ func (p *paymentsMonitor) start() error {
 func (p *paymentsMonitor) stop() {
 	paymentLogger.Info("Stopping payments monitor...")
 
-	close(p.quit)
+	if p.cancel != nil {
+		p.cancel()
+	}
+
 	p.wg.Wait()
 }
 
