@@ -79,6 +79,10 @@ type MonitoringConfig struct {
 	// ProgramStartTime stores a best-effort estimate of when lnd/lndmon was
 	// started.
 	ProgramStartTime time.Time
+
+	// ServerActiveTime stores a best-effort estimate of when lnd reported
+	// SERVER_ACTIVE.
+	ServerActiveTime time.Time
 }
 
 func DefaultConfig() *PrometheusConfig {
@@ -129,7 +133,10 @@ func NewPrometheusExporter(cfg *PrometheusConfig, lnd *lndclient.LndServices,
 		NewWalletCollector(lnd, errChan),
 		NewPeerCollector(lnd.Client, errChan),
 		NewInfoCollector(lnd.Client, errChan),
-		NewStateCollector(lnd, errChan, monitoringCfg.ProgramStartTime),
+		NewStateCollector(
+			monitoringCfg.ProgramStartTime,
+			monitoringCfg.ServerActiveTime,
+		),
 		NewWtClientCollector(lnd, errChan),
 	}
 
