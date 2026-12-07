@@ -132,6 +132,16 @@ func (h *htlcMonitor) collectors() []prometheus.Collector {
 	}
 }
 
+// sendErr blocks until the error is delivered or the monitor is told
+// to shut down. An error still undelivered at shutdown may be dropped,
+// so that stop() is never held up.
+func (h *htlcMonitor) sendErr(err error) {
+	select {
+	case h.errChan <- err:
+	case <-h.quit:
+	}
+}
+
 // consumeHtlcEvents subscribes to a stream of htlc events from lnd and records
 // running totals for our htlcs.
 func (h *htlcMonitor) consumeHtlcEvents() error {
@@ -156,25 +166,23 @@ func (h *htlcMonitor) consumeHtlcEvents() error {
 			select {
 			case event, ok := <-htlcEvents:
 				if !ok {
-					h.errChan <- errors.New("htlc event " +
-						"stream termianted")
+					h.sendErr(errors.New("htlc event " +
+						"stream terminated"))
 					return
 				}
 
 				err := h.processHtlcEvent(event)
 				if err != nil {
-					h.errChan <- err
+					h.sendErr(err)
 					return
 				}
 
 			case err, ok := <-htlcErrChan:
-				h.errChan <- fmt.Errorf("htlc stream "+
-					"exited: %v, closed: %v", err, ok)
+				h.sendErr(fmt.Errorf("htlc stream "+
+					"exited: %v, closed: %v", err, !ok))
 				return
 
 			case <-h.quit:
-				h.errChan <- errors.New("htlc collector " +
-					"shutting down")
 				return
 			}
 		}
