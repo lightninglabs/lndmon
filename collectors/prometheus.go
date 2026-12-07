@@ -1,11 +1,14 @@
 package collectors
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/btcsuite/btcd/btcutil/v2"
@@ -35,12 +38,16 @@ type PrometheusExporter struct {
 	htlcMonitor     *htlcMonitor
 	paymentsMonitor *paymentsMonitor
 
+	// server is the HTTP server that serves our metrics. It is created
+	// by Start.
+	server *exporterServer
+
 	// collectors is the exporter's active set of collectors.
 	collectors []prometheus.Collector
 
-	// errChan is an error channel that we receive errors from our
-	// collectors on.
-	errChan <-chan error
+	// errChan is an error channel that we send errors on and receive
+	// errors from.
+	errChan chan error
 }
 
 // PrometheusConfig is the set of configuration data that specifies the
@@ -177,50 +184,73 @@ func (p *PrometheusExporter) Start() error {
 
 	// Start the htlc monitor goroutine. This will subscribe to htlcs and
 	// update all of our routing-related metrics.
+	htlcStarted := false
 	if !p.monitoringCfg.DisableHtlc {
 		if err := p.htlcMonitor.start(); err != nil {
 			return err
 		}
+
+		htlcStarted = true
 	}
 
 	// Start the payment monitor goroutine. This will subscribe to receive
 	// update for all payments made by lnd and update our payments related
 	// metrics.
+	paymentsStarted := false
 	if !p.monitoringCfg.DisablePayments {
 		if err := p.paymentsMonitor.start(); err != nil {
+			if htlcStarted {
+				p.htlcMonitor.stop()
+			}
+
 			return err
 		}
+
+		paymentsStarted = true
 	}
 
-	// Finally, we'll launch the HTTP server that Prometheus will use to
-	// scrape our metrics.
-	go func() {
-		errorLogger := log.New(
-			os.Stdout, "promhttp",
-			log.Ldate|log.Ltime|log.Lshortfile,
-		)
+	// Finally, we'll start the HTTP server that Prometheus will use to
+	// scrape our metrics. The server is bound synchronously, so a failure
+	// here is reported to the caller and the monitors we started above are
+	// undone before we return.
+	errorLogger := log.New(
+		os.Stdout, "promhttp",
+		log.Ldate|log.Ltime|log.Lshortfile,
+	)
 
-		promHandler := promhttp.InstrumentMetricHandler(
-			prometheus.DefaultRegisterer,
-			promhttp.HandlerFor(
-				prometheus.DefaultGatherer,
-				promhttp.HandlerOpts{
-					ErrorLog:      errorLogger,
-					ErrorHandling: promhttp.ContinueOnError,
-				},
-			),
-		)
-		http.Handle("/metrics", promHandler)
-		Logger.Info(http.ListenAndServe(p.cfg.ListenAddr, nil))
-	}()
+	promHandler := promhttp.InstrumentMetricHandler(
+		prometheus.DefaultRegisterer,
+		promhttp.HandlerFor(
+			prometheus.DefaultGatherer,
+			promhttp.HandlerOpts{
+				ErrorLog:      errorLogger,
+				ErrorHandling: promhttp.ContinueOnError,
+			},
+		),
+	)
 
-	Logger.Info("Prometheus active!")
+	p.server = newExporterServer(
+		p.cfg.ListenAddr, promHandler, p.errChan,
+	)
+	if err := p.server.start(); err != nil {
+		if paymentsStarted {
+			p.paymentsMonitor.stop()
+		}
+
+		if htlcStarted {
+			p.htlcMonitor.stop()
+		}
+
+		return err
+	}
+
+	Logger.Info("Prometheus active! Listening on " + p.server.boundAddr())
 
 	return nil
 }
 
-// Stop shuts down the prometheus exporter, waiting for all goroutines to exit
-// before returning.
+// Stop shuts down the prometheus exporter, waiting for all goroutines to
+// exit before returning.
 func (p *PrometheusExporter) Stop() {
 	log.Println("Stopping Prometheus Exporter")
 	if !p.monitoringCfg.DisableHtlc {
@@ -229,6 +259,12 @@ func (p *PrometheusExporter) Stop() {
 
 	if !p.monitoringCfg.DisablePayments {
 		p.paymentsMonitor.stop()
+	}
+
+	// Shut down the HTTP server, waiting for the serving goroutine to
+	// exit.
+	if p.server != nil {
+		p.server.stop()
 	}
 }
 
@@ -250,4 +286,135 @@ func (p *PrometheusExporter) registerMetrics() error {
 	}
 
 	return nil
+}
+
+// exporterServer is an HTTP server that serves an http.Handler over a TCP
+// listener. It owns the listener and the HTTP server that serves it, and
+// reports unexpected serve failures to a sink.
+type exporterServer struct {
+	// addr is the address to listen on, e.g. "localhost:9092".
+	addr string
+
+	// handler is mounted at /metrics on the server's own mux.
+	handler http.Handler
+
+	// errSink is where unexpected serve failures are reported.
+	errSink chan error
+
+	// listener is the bound listener. It is nil until start succeeds.
+	listener net.Listener
+
+	// server is the HTTP server that serves the listener.
+	server *http.Server
+
+	// done is closed when stop is called so that a serve failure being
+	// reported cannot block shutdown.
+	done chan struct{}
+
+	// wg tracks the serving goroutine.
+	wg sync.WaitGroup
+
+	// started is whether start has run.
+	started bool
+}
+
+// newExporterServer creates an exporterServer for addr that serves handler
+// at /metrics.
+func newExporterServer(addr string, handler http.Handler,
+	errSink chan error) *exporterServer {
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", handler)
+
+	return &exporterServer{
+		addr:    addr,
+		handler: mux,
+		errSink: errSink,
+	}
+}
+
+// boundAddr returns the address the server is bound to, or the empty string
+// if it is not started.
+func (s *exporterServer) boundAddr() string {
+	if s.listener == nil {
+		return ""
+	}
+
+	return s.listener.Addr().String()
+}
+
+// start binds addr and serves it in a background goroutine. An error is
+// returned if the listener cannot be bound.
+func (s *exporterServer) start() error {
+	// An empty address means the default HTTP port, as it did with
+	// http.ListenAndServe.
+	addr := s.addr
+	if addr == "" {
+		addr = ":http"
+	}
+
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w",
+			addr, err)
+	}
+
+	s.serveListener(listener)
+
+	return nil
+}
+
+// serveListener serves listener in a background goroutine.
+func (s *exporterServer) serveListener(listener net.Listener) {
+	s.listener = listener
+	s.server = &http.Server{
+		Handler: s.handler,
+	}
+	s.done = make(chan struct{})
+	s.started = true
+
+	s.wg.Add(1)
+	go s.serve()
+}
+
+// reportErr sends err to the error sink if shutdown has not begun. The send
+// is guarded by done so a full sink never blocks shutdown.
+func (s *exporterServer) reportErr(err error) {
+	select {
+	case s.errSink <- err:
+	case <-s.done:
+	}
+}
+
+// serve runs until the server is shut down or fails, then reports unexpected
+// failures to the error sink.
+func (s *exporterServer) serve() {
+	defer s.wg.Done()
+
+	err := s.server.Serve(s.listener)
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return
+	}
+
+	// The server failed while running.
+	s.reportErr(err)
+}
+
+// stop closes the listener and all connections immediately, then waits
+// for the serving goroutine to exit. It does not wait for in-flight
+// requests: the process is exiting and a blocked scrape handler must not
+// delay shutdown.
+func (s *exporterServer) stop() {
+	if !s.started {
+		return
+	}
+
+	s.started = false
+	close(s.done)
+
+	// Ignore the error. Close makes Serve return http.ErrServerClosed
+	// immediately and does not wait for in-flight requests.
+	_ = s.server.Close()
+
+	s.wg.Wait()
 }
