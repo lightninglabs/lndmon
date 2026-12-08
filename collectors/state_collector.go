@@ -1,99 +1,44 @@
 package collectors
 
 import (
-	"context"
-	"fmt"
-	"sync"
 	"time"
 
-	"github.com/lightninglabs/lndclient"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// StateCollector is a collector that keeps track of LND's state.
+// StateCollector is a collector that publishes the time from lndmon
+// starting until lnd reported SERVER_ACTIVE. This includes any time spent
+// waiting for the wallet to be unlocked, and only reflects lnd's own startup
+// when lndmon is started together with lnd.
 type StateCollector struct {
-	lnd *lndclient.LndServices
-
-	// timeToStartDesc is a gauge to track time from unlocked to started of LND.
-	timeToStartDesc *prometheus.Desc
-
-	// timeToUnlockDesc is a gauge to track the time to unlock of LND.
-	timeToUnlockDesc *prometheus.Desc
-
-	// programStartTime records a best-effort timestamp of when lndmon was started.
+	// programStartTime records a best-effort timestamp of when lndmon was
+	// started.
 	programStartTime time.Time
 
-	// unlockTime records a best-effort timestamp of when LND was unlocked.
-	unlockTime time.Time
-
-	// endTime records when LND makes a transition from UNLOCKED to
+	// serverActiveTime records a best-effort timestamp of when lnd reported
 	// SERVER_ACTIVE.
-	// If lndmon starts after LND has already reached SERVER_ACTIVE, no
-	// startup time metric will be emitted.
-	endTime time.Time
+	serverActiveTime time.Time
 
-	// mutex is a lock for preventing concurrent writes to unlockTime or
-	// endTime.
-	mutex sync.RWMutex
-
-	// errChan is a channel that we send any errors that we encounter into.
-	// This channel should be buffered so that it does not block sends.
-	errChan chan<- error
+	// timeToStartDesc is a gauge to track the time from lndmon starting
+	// until lnd reported SERVER_ACTIVE.
+	timeToStartDesc *prometheus.Desc
 }
 
 // NewStateCollector returns a new instance of the StateCollector.
-func NewStateCollector(lnd *lndclient.LndServices,
-	errChan chan<- error, programStartTime time.Time) *StateCollector {
+func NewStateCollector(
+	programStartTime time.Time,
+	serverActiveTime time.Time) *StateCollector {
 
-	sc := &StateCollector{
-		lnd: lnd,
+	return &StateCollector{
 		timeToStartDesc: prometheus.NewDesc(
 			"lnd_time_to_start_millisecs",
-			"time to start in milliseconds",
-			nil, nil,
-		),
-		timeToUnlockDesc: prometheus.NewDesc(
-			"lnd_time_to_unlock_millisecs",
-			"time to unlocked in milliseconds",
-			nil, nil,
+			"Time in milliseconds from lndmon starting until "+
+				"lnd reported SERVER_ACTIVE.",
+			nil,
+			nil,
 		),
 		programStartTime: programStartTime,
-		unlockTime:       time.Now(),
-		errChan:          errChan,
-	}
-
-	go sc.monitorStateChanges()
-	return sc
-}
-
-// monitorStateChanges checks the state every second to catch fast transitions.
-func (s *StateCollector) monitorStateChanges() {
-	var serverActiveReached bool
-
-	stateUpdates, errChan, err := s.lnd.State.SubscribeState(context.Background())
-	if err != nil {
-		s.errChan <- fmt.Errorf("StateCollector SubscribeState failed with: %v", err)
-		return
-	}
-
-	for {
-		select {
-		case state := <-stateUpdates:
-			s.mutex.Lock()
-			if state == lndclient.WalletStateServerActive && !s.unlockTime.IsZero() {
-				s.endTime = time.Now()
-				serverActiveReached = true
-			}
-			s.mutex.Unlock()
-
-			if serverActiveReached {
-				return
-			}
-
-		case err := <-errChan:
-			s.errChan <- fmt.Errorf("StateCollector state update failed with: %v", err)
-			return
-		}
+		serverActiveTime: serverActiveTime,
 	}
 }
 
@@ -104,28 +49,26 @@ func (s *StateCollector) monitorStateChanges() {
 // NOTE: Part of the prometheus.Collector interface.
 func (s *StateCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- s.timeToStartDesc
-	ch <- s.timeToUnlockDesc
 }
 
 // Collect is called by the Prometheus registry when collecting metrics.
 //
 // NOTE: Part of the prometheus.Collector interface.
 func (s *StateCollector) Collect(ch chan<- prometheus.Metric) {
-	// Lock for read
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	// We have set unlockTime and endTime.
-	// Calculate the differences and emit a metric.
-	if !s.unlockTime.IsZero() && !s.endTime.IsZero() {
-		timeToUnlockInMSecs := s.unlockTime.Sub(s.programStartTime).Milliseconds()
-		timeToStartInMSecs := s.endTime.Sub(s.unlockTime).Milliseconds()
-		ch <- prometheus.MustNewConstMetric(
-			s.timeToStartDesc, prometheus.GaugeValue, float64(timeToStartInMSecs),
-		)
-
-		ch <- prometheus.MustNewConstMetric(
-			s.timeToUnlockDesc, prometheus.GaugeValue, float64(timeToUnlockInMSecs),
-		)
+	// Emit nothing if either timestamp is zero. MonitoringConfig is
+	// exported and callers can construct it without ServerActiveTime;
+	// emitting a value would be meaningless.
+	if s.programStartTime.IsZero() || s.serverActiveTime.IsZero() {
+		return
 	}
+
+	timeToStartInMSecs := s.serverActiveTime.Sub(
+		s.programStartTime,
+	).Milliseconds()
+
+	ch <- prometheus.MustNewConstMetric(
+		s.timeToStartDesc,
+		prometheus.GaugeValue,
+		float64(timeToStartInMSecs),
+	)
 }

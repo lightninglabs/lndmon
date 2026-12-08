@@ -65,6 +65,10 @@ func start() error {
 	}
 	defer lnd.Close()
 
+	// lnd is now confirmed SERVER_ACTIVE. Record this time as a
+	// best-effort timestamp for when lnd reported it was ready.
+	serverActiveTime := time.Now()
+
 	monitoringCfg := collectors.MonitoringConfig{
 		DisableGraph:    cfg.DisableGraph,
 		DisableHtlc:     cfg.DisableHtlc,
@@ -78,6 +82,7 @@ func start() error {
 		monitoringCfg.PrimaryNode = &primaryNode
 	}
 	monitoringCfg.ProgramStartTime = programStartTime
+	monitoringCfg.ServerActiveTime = serverActiveTime
 
 	// Start our Prometheus exporter. This exporter spawns a goroutine
 	// that pulls metrics from our lnd client on a set interval.
