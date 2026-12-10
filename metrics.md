@@ -39,7 +39,8 @@
 * `lnd_graph_max_htlc_msat_{min, max, avg, median}`: the min/max/avg/median max htlc across all channels
  
 ## Peer Metrics
-* `lnd_peer_count`: total number of peers
+* `lnd_peers_connected`: number of currently connected peers (gauge)
+* `lnd_peer_count`: the same count, exported as a counter for compatibility
 * `lnd_peer_ping_time_microsecond`: ping time for this peer in microseconds
 * `lnd_peer_sent_sat`: satoshis sent to this peer
 * `lnd_peer_recv_sat`: satoshis received from this peer

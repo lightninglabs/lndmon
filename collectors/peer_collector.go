@@ -11,7 +11,8 @@ import (
 
 // PeerCollector is a collector that keeps track of peer information.
 type PeerCollector struct {
-	peerCountDesc *prometheus.Desc
+	peerCountDesc      *prometheus.Desc
+	connectedPeersDesc *prometheus.Desc
 
 	pingTimeDesc *prometheus.Desc
 
@@ -37,6 +38,10 @@ func NewPeerCollector(lnd lndclient.LightningClient,
 	return &PeerCollector{
 		peerCountDesc: prometheus.NewDesc(
 			"lnd_peer_count", "total number of peers",
+			nil, nil,
+		),
+		connectedPeersDesc: prometheus.NewDesc(
+			"lnd_peers_connected", "number of currently connected peers",
 			nil, nil,
 		),
 		pingTimeDesc: prometheus.NewDesc(
@@ -73,6 +78,7 @@ func NewPeerCollector(lnd lndclient.LightningClient,
 // NOTE: Part of the prometheus.Collector interface.
 func (p *PeerCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- p.peerCountDesc
+	ch <- p.connectedPeersDesc
 
 	ch <- p.pingTimeDesc
 
@@ -103,9 +109,12 @@ func (p *PeerCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
+	peerCount := float64(len(listPeersResp))
 	ch <- prometheus.MustNewConstMetric(
-		p.peerCountDesc, prometheus.CounterValue,
-		float64(len(listPeersResp)),
+		p.peerCountDesc, prometheus.CounterValue, peerCount,
+	)
+	ch <- prometheus.MustNewConstMetric(
+		p.connectedPeersDesc, prometheus.GaugeValue, peerCount,
 	)
 
 	for _, peer := range listPeersResp {
