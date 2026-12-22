@@ -56,6 +56,10 @@ func (s *statsCompiler) Observe(value float64) {
 // Report generates the final stats report. This should only be called after
 // all samples have been fed into the Observe()  method.
 func (s *statsCompiler) Report() statsReport {
+	if len(s.samples) == 0 {
+		return statsReport{}
+	}
+
 	s.avg = s.sum / float64(len(s.samples))
 
 	s.median = (func() float64 {
